@@ -20,6 +20,7 @@ typedef struct {
     uint64_t memory[BYTES/8];Event events[512];size_t event_count,calls,fail_call;
     size_t cb,gr1;unsigned bank,enabled_seen,timeout,corrupt_tcr,corrupt_enable;
     unsigned fault_on_enable,fail_disable,fail_after_write,sheng_bits;
+    unsigned transient_tcr_glitches;
 } Fixture;
 static Fixture f;
 static ArmSmmu4KConfig lower={48,48,0x10000000,16},upper={48,48,0x11000000,16};
@@ -38,7 +39,12 @@ static int read32(void *cookie,size_t at,uint32_t *out)
 {
     CHECK(cookie==&f && !(at&3) && at<=BYTES-4);
     if(event(0,at,0))return 1;
-    *out=(at==f.cb+0x7f4 && f.timeout)?1:get32(at);return 0;
+    *out=(at==f.cb+0x7f4 && f.timeout)?1:get32(at);
+    if(at==f.cb+0x30 && f.transient_tcr_glitches) {
+        --f.transient_tcr_glitches;
+        *out^=(1u<<7); /* transient EPD0 toggle during CP_SMMU_TABLE_UPDATE */
+    }
+    return 0;
 }
 static int read64(void *cookie,size_t at,uint64_t *out)
 {
@@ -178,6 +184,23 @@ int main(void)
     io=reset(0);f.fault_on_enable=1;f.fail_disable=1;
     CHECK(ArmSmmu4KProgramDisabledContext(&io,f.bank,&config,4,&r)==ArmSmmu4KFault);
     CHECK(r.enabled && !r.disabled_verified && r.must_retain_tables && get32(f.cb)&1);
+    /* Upstream PR #5: transient StateMismatch during CP_SMMU_TABLE_UPDATE retries when ttbr0_switched=1. */
+    {
+        ArmSmmu4KIo tio=reset(0);
+        ArmSmmu4KContextConfig sw=config;sw.ttbr0_switched=1;
+        CHECK(ArmSmmu4KProgramDisabledContext(&tio,f.bank,&sw,4,&r)==ArmSmmu4KSuccess && r.enabled);
+        /* 3 transient glitches clear within 32 retries -> ObserveOwnedContext succeeds. */
+        f.event_count=f.calls=0;f.transient_tcr_glitches=3;
+        CHECK(ArmSmmu4KObserveOwnedContext(&tio,f.bank,&sw,&r)==ArmSmmu4KSuccess && !f.transient_tcr_glitches);
+        /* Persistent glitch (>33 reads) still fails with ArmSmmu4KStateMismatch. */
+        f.event_count=f.calls=0;f.transient_tcr_glitches=40;
+        CHECK(ArmSmmu4KObserveOwnedContext(&tio,f.bank,&sw,&r)==ArmSmmu4KStateMismatch && f.transient_tcr_glitches==7);
+        /* Non-switched context (ttbr0_switched=0) never retries a StateMismatch. */
+        ArmSmmu4KContextConfig nsw=config;nsw.ttbr0_switched=0;
+        f.event_count=f.calls=0;f.transient_tcr_glitches=2;
+        CHECK(ArmSmmu4KObserveOwnedContext(&tio,f.bank,&nsw,&r)==ArmSmmu4KStateMismatch && f.transient_tcr_glitches==1);
+        f.transient_tcr_glitches=0;
+    }
     direct_adapter();
     printf("PASS: real programming/disable code on software I/O fixture, TCR-before-TTBR/enable ordering, %zu I/O failure controls, bounded timeout/quarantine, fault/refusal, sheng read-only TBI/ASIDPNE bits and direct AArch64 adapter memory checks\n",faults);
     puts("No hardware MMIO, active GPU translation or GPU execution observed");

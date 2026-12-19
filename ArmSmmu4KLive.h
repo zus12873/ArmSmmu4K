@@ -38,6 +38,9 @@ typedef struct {
      * table (whose updates observed it) before the first update. The table graphs are still proved as for an installed table, and an
      * unmap still invalidates the table's own ASID, which also drops what it left cached while it ran. */
     unsigned detached;
+    /* Unlinked zeroed 4 KiB pages retained after an OOM during a multi-block partial-split pre-allocation, reused on later maps/splits. */
+    uint64_t spare_pa;
+    size_t spare_count;
 } ArmSmmu4KLiveState;
 typedef struct {
     void *cookie;

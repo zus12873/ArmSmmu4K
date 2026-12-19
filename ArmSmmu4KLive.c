@@ -325,6 +325,40 @@ static ArmSmmu4KStatus walk(const ArmSmmu4KLiveArena *a,const ArmSmmu4KResult *s
     }
     return ArmSmmu4KSuccess;
 }
+static ArmSmmu4KStatus alloc_table_page(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,
+    uint64_t physical_limit,uint64_t *physical,volatile uint64_t **mapping,ArmSmmu4KLiveResult *r)
+{
+    uint64_t pa=0;volatile uint64_t *pg=0;
+    if(state->spare_count) {
+        pa=state->spare_pa;
+        pg=a->pages->find(a->pages->cookie,pa);
+        if(!pg || (pa&4095) || pa>=physical_limit)return ArmSmmu4KStateMismatch;
+        const uint64_t next=state->spare_count>1?pg[0]:0;
+        pg[0]=0;
+        state->spare_pa=next;
+        --state->spare_count;
+    } else {
+        if(a->pages->allocate(a->pages->cookie,&pa,&pg))return ArmSmmu4KCapacity;
+        if(!pg || (pa&4095) || pa>=physical_limit || a->pages->find(a->pages->cookie,pa)!=pg)
+            return ArmSmmu4KStateMismatch;
+    }
+    for(size_t i=0;i<512;++i) {++r->descriptor_reads;if(pg[i])return ArmSmmu4KStateMismatch;}
+    *physical=pa;*mapping=pg;
+    return ArmSmmu4KSuccess;
+}
+static void stash_split_queue(const ArmSmmu4KTablePages *pages,ArmSmmu4KLiveState *state,uint64_t head_pa,size_t count)
+{
+    while(count) {
+        volatile uint64_t *pg=pages->find(pages->cookie,head_pa);
+        if(!pg)break;
+        const uint64_t next=count>1?pg[0]:0;
+        pg[0]=state->spare_count?state->spare_pa:0;
+        state->spare_pa=head_pa;
+        ++state->spare_count;
+        head_pa=next;
+        --count;
+    }
+}
 static ArmSmmu4KStatus l2_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,const ArmSmmu4KLiveVisibility *visibility,
     uint64_t va,int create,volatile uint64_t **entry,volatile uint64_t **l2table,ArmSmmu4KLiveResult *r)
 {
@@ -341,11 +375,9 @@ static ArmSmmu4KStatus l2_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *
         if(!value) {
             if(!create)return ArmSmmu4KSuccess;
             uint64_t physical=0;volatile uint64_t *page=0;
-            if(a->pages->allocate(a->pages->cookie,&physical,&page))return ArmSmmu4KCapacity;
-            if(!page || (physical&4095) || physical>=physical_limit || a->pages->find(a->pages->cookie,physical)!=page)
-                return ArmSmmu4KStateMismatch;
+            ArmSmmu4KStatus alloc_st=alloc_table_page(a,state,physical_limit,&physical,&page,r);
+            if(alloc_st!=ArmSmmu4KSuccess)return alloc_st;
             ++state->tables.table_pages;
-            for(size_t i=0;i<512;++i) {++r->descriptor_reads;if(page[i])return ArmSmmu4KStateMismatch;}
             if(visibility->publish_table_page(visibility->cookie,page,4096))return ArmSmmu4KIoError;
             ++r->published_pages;
             value=physical|3u;table[slot]=value;++r->descriptor_writes;
@@ -379,11 +411,9 @@ static ArmSmmu4KStatus leaf_entry(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState
         if(!value) {
             if(!create)return ArmSmmu4KSuccess;
             uint64_t physical=0;volatile uint64_t *page=0;
-            if(a->pages->allocate(a->pages->cookie,&physical,&page))return ArmSmmu4KCapacity;
-            if(!page || (physical&4095) || physical>=physical_limit || a->pages->find(a->pages->cookie,physical)!=page)
-                return ArmSmmu4KStateMismatch;
+            ArmSmmu4KStatus alloc_st=alloc_table_page(a,state,physical_limit,&physical,&page,r);
+            if(alloc_st!=ArmSmmu4KSuccess)return alloc_st;
             ++state->tables.table_pages;
-            for(size_t i=0;i<512;++i) {++r->descriptor_reads;if(page[i])return ArmSmmu4KStateMismatch;}
             if(visibility->publish_table_page(visibility->cookie,page,4096))return ArmSmmu4KIoError;
             ++r->published_pages;
             value=physical|3u;table[slot]=value;++r->descriptor_writes;
@@ -661,6 +691,9 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     /* The context image and faults are observed around the stores of the whole-verification update only, and remembered there; the
      * caller observes its routes on its own schedule. After it the bank stays the caller's exclusively owned one; each of these
      * reads is a device register access, and an update observed it five times (int-159: 1.1 ms of a 1.7 ms buffer map). */
+    uint64_t split_head_pa=0;
+    volatile uint64_t *split_tail_pg=0;
+    size_t split_count=0;
     const int observed=!state->detached && (whole || !state->context_offset);
     if(observed) {
         status=ArmSmmu4KObserveOwnedContext(io,bank,context,&r->synchronization);
@@ -683,6 +716,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             initial.id2!=r->synchronization.id2 || initial.context_offset!=r->synchronization.context_offset)
             {status=ArmSmmu4KStateMismatch;goto poisoned;}
     }
+    const uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
     /* A map first links every table its leaves (or L2 blocks) need: empty tables, published before they are linked, change no
      * translation. One that cannot be had ends the update here, with no leaf written and the tables made so far kept. */
     if(map) {
@@ -705,13 +739,51 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             const uint64_t next=(va|(UINT64_C(512)*PAGE-1))+1-changes[i].iova;
             if(next>offset+PAGE)offset=next-PAGE;
         }
+    } else {
+        /* Pre-allocate every L3 table needed to split partially unmapped 2 MiB L2 blocks BEFORE mutating any L2 or L3 entry,
+         * so an allocation failure returns ArmSmmu4KCapacity cleanly without poisoning or half-splitting the active VM. */
+        int have_last_split=0;
+        uint64_t last_split_2m=0;
+        for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
+            const uint64_t va=changes[i].iova+offset;
+            if(can_l2_block(&changes[i],va)) {
+                offset+=BLOCK_2M;continue;
+            }
+            const uint64_t va_2m=va&~(BLOCK_2M-1);
+            uint64_t adv=BLOCK_2M-(va-va_2m);
+            if(adv>changes[i].bytes-offset)adv=changes[i].bytes-offset;
+            volatile uint64_t *l2e=0,*l2t=0;
+            status=l2_entry(a,state,visibility,va,0,&l2e,&l2t,r);
+            if(status!=ArmSmmu4KSuccess) {stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;goto poisoned;}
+            if(l2e && ((*l2e)&3u)==1u && (!have_last_split || va_2m!=last_split_2m)) {
+                const ArmSmmu4KRange *r0=find(before,count,va_2m);
+                if(!r0 || !can_l2_block(r0,va_2m)) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;
+                    status=ArmSmmu4KStateMismatch;goto poisoned;
+                }
+                uint64_t physical=0;volatile uint64_t *l3page=0;
+                status=alloc_table_page(a,state,physical_limit,&physical,&l3page,r);
+                if(status==ArmSmmu4KCapacity) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);
+                    return ArmSmmu4KCapacity;
+                }
+                if(status!=ArmSmmu4KSuccess) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;
+                    goto poisoned;
+                }
+                if(!split_count) {split_head_pa=physical;split_tail_pg=l3page;}
+                else {split_tail_pg[0]=physical;split_tail_pg=l3page;}
+                ++split_count;
+                last_split_2m=va_2m;have_last_split=1;
+            }
+            offset+=adv;
+        }
     }
-    /* All validation precedes the first leaf/block store. Caller keeps every master
+    /* All validation and pre-allocation precede the first leaf/block store. Caller keeps every master
      * quiesced and retains both old/new object references through this call. */
     struct leaf_cache stores={0,0};
     volatile uint64_t *last_l2=0,*last_leaf=0;
     int unmapped_large=0;
-    const uint64_t physical_limit=UINT64_C(1)<<a->config.output_bits;
     for(size_t i=0;i<change_count;++i)for(uint64_t offset=0;offset<changes[i].bytes;) {
         const uint64_t va=changes[i].iova+offset;
         if(can_l2_block(&changes[i],va)) {
@@ -740,29 +812,36 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
             if(l2e && ((*l2e)&3u)==1u) {
                 const uint64_t va_2m=va&~(BLOCK_2M-1);
                 const ArmSmmu4KRange *r0=find(before,count,va_2m);
-                if(!r0 || !can_l2_block(r0,va_2m)) {status=ArmSmmu4KStateMismatch;goto poisoned;}
-                uint64_t physical=0;volatile uint64_t *l3page=0;
-                if(a->pages->allocate(a->pages->cookie,&physical,&l3page)) {
-                    if(!r->descriptor_writes && !last_l2 && !last_leaf)return ArmSmmu4KCapacity;
-                    status=ArmSmmu4KCapacity;goto poisoned;
+                if(!r0 || !can_l2_block(r0,va_2m) || !split_count) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;
+                    status=ArmSmmu4KStateMismatch;goto poisoned;
                 }
-                if(!l3page || (physical&4095) || physical>=physical_limit || a->pages->find(a->pages->cookie,physical)!=l3page)
-                    {status=ArmSmmu4KStateMismatch;goto poisoned;}
-                ++state->tables.table_pages;
-                for(size_t k=0;k<512;++k) {++r->descriptor_reads;if(l3page[k]) {status=ArmSmmu4KStateMismatch;goto poisoned;}}
+                const uint64_t physical=split_head_pa;
+                volatile uint64_t *l3page=a->pages->find(a->pages->cookie,physical);
+                if(!l3page) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;
+                    status=ArmSmmu4KStateMismatch;goto poisoned;
+                }
+                const uint64_t next_pa=split_count>1?l3page[0]:0;
+                l3page[0]=0;
+                split_head_pa=next_pa;
+                --split_count;
                 for(size_t k=0;k<512;++k) {
                     const uint64_t pva=va_2m+k*PAGE;
-                    if(find(changes,change_count,pva))continue;
+                    if(find(changes,change_count,pva)) {l3page[k]=0;continue;}
                     uint64_t desc=descriptor_base(r0,pva);
                     const uint64_t blk=pva&~(CONTIG_64K-1);
                     if(!range_overlaps(changes,change_count,blk,blk+(CONTIG_64K-1)))desc|=CONTIG_BIT;
                     l3page[k]=desc;++r->descriptor_writes;
                 }
-                if(visibility->publish_table_page(visibility->cookie,l3page,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
+                if(visibility->publish_table_page(visibility->cookie,l3page,4096)) {
+                    stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;
+                    status=ArmSmmu4KIoError;goto poisoned;
+                }
                 ++r->published_pages;
-                *l2e=physical|3u;++r->descriptor_writes;++r->l2_blocks_split;unmapped_large=1;
+                *l2e=physical|3u;++state->tables.table_pages;++r->descriptor_writes;++r->l2_blocks_split;unmapped_large=1;
                 if(l2t!=last_l2) {
-                    if(last_l2) {if(visibility->publish_table_page(visibility->cookie,last_l2,4096)) {status=ArmSmmu4KIoError;goto poisoned;} ++r->published_pages;}
+                    if(last_l2) {if(visibility->publish_table_page(visibility->cookie,last_l2,4096)) {stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;status=ArmSmmu4KIoError;goto poisoned;} ++r->published_pages;}
                     last_l2=l2t;
                 }
                 uint64_t adv=BLOCK_2M-(va-va_2m);
@@ -796,6 +875,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
         }
         offset+=PAGE;
     }
+    if(split_count) {stash_split_queue(a->pages,state,split_head_pa,split_count);split_count=0;status=ArmSmmu4KStateMismatch;goto poisoned;}
     if(last_l2) {
         if(visibility->publish_table_page(visibility->cookie,last_l2,4096)) {status=ArmSmmu4KIoError;goto poisoned;}
         ++r->published_pages;
@@ -837,6 +917,7 @@ static ArmSmmu4KStatus update(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *st
     r->complete=1;r->translation_removed=!map;r->must_retain_resources=0;
     return ArmSmmu4KSuccess;
 poisoned:
+    stash_split_queue(a->pages,state,split_head_pa,split_count);
     state->poisoned=1;if(peer)peer->state->poisoned=1;return status;
 }
 ArmSmmu4KStatus ArmSmmu4KLiveUpdate(const ArmSmmu4KLiveArena *a,ArmSmmu4KLiveState *state,

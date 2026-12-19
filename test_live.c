@@ -613,9 +613,10 @@ static unsigned large_pages(void)
         CHECK(state.tables.table_pages==3 && (l2_pte(r.iova)&3)==1);
         ArmSmmu4KRange hole={r.iova+0x10000,r.physical+0x10000,4096,3,0,2};
         /* Refused L3 allocation on split leaves the L2 block intact and state unpoisoned. */
-        main_pages.refuse_after=0;reset_counters();
+        main_pages.refuse_after=0;reset_counters();memcpy(snapshot,tables,sizeof(tables));
         CHECK(update(&r,1,&hole,0)==ArmSmmu4KCapacity && !state.poisoned && !result.complete);
-        CHECK(state.tables.table_pages==3 && (l2_pte(r.iova)&3)==1);
+        CHECK(!result.descriptor_writes && !result.published_pages && !result.l2_blocks_split);
+        CHECK(state.tables.table_pages==3 && (l2_pte(r.iova)&3)==1 && !memcmp(snapshot,tables,sizeof(tables)));
         main_pages.refuse_after=SIZE_MAX;reset_counters();
         CHECK(update(&r,1,&hole,0)==ArmSmmu4KSuccess);complete(1,511);
         CHECK(result.l2_blocks_split==1 && state.tables.table_pages==4 && (l2_pte(r.iova)&3)==3);
@@ -649,6 +650,76 @@ static unsigned large_pages(void)
         reset_counters();
         CHECK(update(&r2,1,&r2,0)==ArmSmmu4KSuccess);complete(1,0);
         CHECK(f.tlbi_calls==1 && !f.page_tlbi_calls);
+        ++count;
+    }
+    /* 2b. Pre-allocation hardening: OOM on a later partial split in a multi-range unmap batch must NOT mutate earlier L2 blocks,
+     * must NOT poison the VM, must leave table_pages consistent for Audit, and must zero/discard queued split pages cleanly. */
+    {
+        setup(48,0,48,0,0x400000);
+        arena.bytes=0x800000;arena.config.leaf_budget=2048;
+        ArmSmmu4KRange blk[3]={
+            {arena.iova,0x40000000,0x200000,3,0,2},
+            {arena.iova+0x200000,0x40200000,0x200000,3,0,2},
+            {arena.iova+0x400000,0x40400000,0x200000,3,0,2},
+        };
+        CHECK(batch(0,0,blk,3,1)==ArmSmmu4KSuccess);complete(0,1536);
+        CHECK(result.l2_blocks_mapped==3 && state.tables.table_pages==3 && main_pages.used==3);
+        /* (a) Whole-block unmap of blk[0] + partial split of blk[1] with refuse_after=0: blk[0] must stay mapped! */
+        ArmSmmu4KRange mixed_unmap[2]={
+            blk[0],
+            {blk[1].iova,blk[1].physical,4096,3,0,2},
+        };
+        ArmSmmu4KLiveResult audit;
+        main_pages.refuse_after=0;reset_counters();memcpy(snapshot,tables,sizeof(tables));
+        CHECK(batch(blk,3,mixed_unmap,2,0)==ArmSmmu4KCapacity && !state.poisoned && !result.complete);
+        CHECK(!result.descriptor_writes && !result.published_pages && !result.l2_blocks_unmapped && !result.l2_blocks_split);
+        CHECK(state.tables.table_pages==3 && !memcmp(snapshot,tables,sizeof(tables)));
+        CHECK(ArmSmmu4KLiveAudit(&arena,&state,blk,3,&audit)==ArmSmmu4KSuccess && audit.complete);
+        /* (b) Partial split of blk[0] AND blk[1] with refuse_after=1 (blk[0] L3 allocates, blk[1] L3 OOMs):
+         * neither block may be split, state stays unpoisoned, table_pages stays 3, and queued page is zeroed back. */
+        ArmSmmu4KRange two_splits[2]={
+            {blk[0].iova,blk[0].physical,4096,3,0,2},
+            {blk[1].iova,blk[1].physical,4096,3,0,2},
+        };
+        const size_t used_before=main_pages.used;
+        main_pages.refuse_after=1;reset_counters();memcpy(snapshot,tables,sizeof(tables));
+        CHECK(batch(blk,3,two_splits,2,0)==ArmSmmu4KCapacity && !state.poisoned && !result.complete);
+        CHECK(!result.descriptor_writes && !result.published_pages && !result.l2_blocks_split);
+        CHECK(state.tables.table_pages==3 && state.spare_count==1 && main_pages.used==used_before+1);
+        CHECK((l2_pte(blk[0].iova)&3)==1 && (l2_pte(blk[1].iova)&3)==1);
+        CHECK(!memcmp(snapshot,tables,used_before*4096));
+        for(size_t k=0;k<512;++k)CHECK(tables[used_before*512+k]==0);
+        CHECK(ArmSmmu4KLiveAudit(&arena,&state,blk,3,&audit)==ArmSmmu4KSuccess && audit.complete);
+        /* (c) Retry the two splits with memory available: reuses the stashed spare page with zero leaked pages. */
+        main_pages.refuse_after=SIZE_MAX;reset_counters();
+        CHECK(batch(blk,3,two_splits,2,0)==ArmSmmu4KSuccess);complete(1,1534);
+        CHECK(result.l2_blocks_split==2 && state.tables.table_pages==5 && state.spare_count==0 && main_pages.used==5);
+        CHECK((l2_pte(blk[0].iova)&3)==3 && (l2_pte(blk[1].iova)&3)==3 && (l2_pte(blk[2].iova)&3)==1);
+        CHECK(pte(blk[0].iova)==0 && pte(blk[1].iova)==0);
+        CHECK(pte(blk[0].iova+4096)==((blk[0].physical+4096)|source_permission_pte(3,0)|3));
+        CHECK(pte(blk[1].iova+4096)==((blk[1].physical+4096)|source_permission_pte(3,0)|3));
+        /* (d) Two separate holes in the same 2 MiB block (blk[2]) allocate exactly one L3 table. */
+        ArmSmmu4KRange cur[3]={
+            {blk[0].iova+4096,blk[0].physical+4096,0x200000-4096,3,0,2},
+            {blk[1].iova+4096,blk[1].physical+4096,0x200000-4096,3,0,2},
+            blk[2],
+        };
+        ArmSmmu4KRange same_blk_holes[2]={
+            {blk[2].iova,blk[2].physical,4096,3,0,2},
+            {blk[2].iova+0x10000,blk[2].physical+0x10000,4096,3,0,2},
+        };
+        reset_counters();
+        CHECK(batch(cur,3,same_blk_holes,2,0)==ArmSmmu4KSuccess);complete(1,1532);
+        CHECK(result.l2_blocks_split==1 && state.tables.table_pages==6);
+        CHECK(pte(blk[2].iova)==0 && pte(blk[2].iova+0x10000)==0);
+        CHECK(pte(blk[2].iova+4096)==((blk[2].physical+4096)|source_permission_pte(3,0)|3));
+        CHECK(pte(blk[2].iova+0x20000)==((blk[2].physical+0x20000)|source_permission_pte(3,0)|3|contig));
+        ArmSmmu4KRange after_d[4]={
+            cur[0],cur[1],
+            {blk[2].iova+4096,blk[2].physical+4096,0xf000,3,0,2},
+            {blk[2].iova+0x11000,blk[2].physical+0x11000,0x200000-0x11000,3,0,2},
+        };
+        CHECK(ArmSmmu4KLiveAudit(&arena,&state,after_d,4,&audit)==ArmSmmu4KSuccess && audit.complete);
         ++count;
     }
     /* 3. 64 KiB L3 Contiguous bit: aligned 128 KiB run, misaligned PA fallback, partial unmap clearing siblings' bit 52, and audit. */
